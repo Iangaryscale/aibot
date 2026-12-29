@@ -4,7 +4,10 @@
 运行：streamlit run app.py
 """
 
+import json
 import os
+from datetime import datetime
+from pathlib import Path
 
 import openai
 import streamlit as st
@@ -25,6 +28,9 @@ TEMPERATURE = 0.7
 
 # 仅用于侧边栏展示的人设名称，可随意修改，不影响 SYSTEM 提示词
 PERSONA_NAME = "互联网大厂面试官"
+
+# 每轮对话的本地 JSONL 记录文件（与 app.py 同目录）
+HISTORY_FILE = Path(__file__).with_name("chat_history.jsonl")
 
 api_key = os.getenv("DEEPSEEK_API_KEY")
 client = (
@@ -55,6 +61,51 @@ def call_api(messages):
     )
 
 
+def save_round_to_jsonl(user_text: str, assistant_text: str) -> None:
+    """把一轮完整对话追加写入本地 JSONL 文件，一行一条记录。"""
+    record = {
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+        "persona": PERSONA_NAME,
+        "user": user_text,
+        "assistant": assistant_text,
+    }
+    try:
+        with HISTORY_FILE.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError as e:
+        st.warning(f"本地对话记录写入失败：{e}")
+
+
+def build_markdown(messages) -> str:
+    """把当前会话（不含 system）整理成可下载的 Markdown 记录。"""
+    dialogue = [m for m in messages if m["role"] != "system"]
+    lines = [
+        "# 模拟面试官对话记录",
+        "",
+        f"- 人设：{PERSONA_NAME}",
+        f"- 导出时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        "",
+    ]
+    if not dialogue:
+        lines.append("_暂无对话记录_")
+        return "\n".join(lines) + "\n"
+    for i in range(0, len(dialogue), 2):
+        user_msg = dialogue[i]
+        assistant_msg = dialogue[i + 1] if i + 1 < len(dialogue) else None
+        lines.append(f"## 第 {i // 2 + 1} 轮")
+        lines.append("")
+        lines.append("**用户：**")
+        lines.append("")
+        lines.append(user_msg["content"])
+        lines.append("")
+        if assistant_msg:
+            lines.append("**面试官：**")
+            lines.append("")
+            lines.append(assistant_msg["content"])
+            lines.append("")
+    return "\n".join(lines)
+
+
 def friendly_error(exc: Exception) -> str:
     """把 API 异常转成面向用户的中文提示。"""
     if isinstance(exc, openai.AuthenticationError):
@@ -77,6 +128,13 @@ with st.sidebar:
     st.markdown("### 当前人设")
     st.write(PERSONA_NAME)
     st.divider()
+    st.download_button(
+        "导出对话",
+        data=build_markdown(st.session_state.messages),
+        file_name=f"interview_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md",
+        mime="text/markdown",
+        width="stretch",
+    )
     if st.button("清空对话", width="stretch"):
         clear_history()
         st.rerun()
@@ -132,3 +190,5 @@ if prompt := st.chat_input("请输入你的回答…"):
                 st.session_state.messages.append(
                     {"role": "assistant", "content": reply}
                 )
+                # 一轮完整对话落盘到本地 JSONL
+                save_round_to_jsonl(prompt, reply)
