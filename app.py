@@ -26,6 +26,10 @@ SYSTEM = """你是一位有 10 年经验的互联网大厂面试官，擅长技�
 MODEL = "deepseek-chat"
 TEMPERATURE = 0.7
 
+# DeepSeek 平台单价（元 / 百万 tokens），用于估算花费，可自行调整
+INPUT_PRICE_PER_M = 2.0
+OUTPUT_PRICE_PER_M = 3.0
+
 # 仅用于侧边栏展示的人设名称，可随意修改，不影响 SYSTEM 提示词
 PERSONA_NAME = "互联网大厂面试官"
 
@@ -45,10 +49,14 @@ client = (
 if "messages" not in st.session_state:
     st.session_state.messages = [{"role": "system", "content": SYSTEM}]
 
+if "token_stats" not in st.session_state:
+    st.session_state.token_stats = {"rounds": 0, "input_tokens": 0, "output_tokens": 0}
+
 
 def clear_history() -> None:
-    """清空对话，只保留 system 消息。"""
+    """清空对话（只保留 system 消息），同时归零本会话 Token 统计。"""
     st.session_state.messages = [{"role": "system", "content": SYSTEM}]
+    st.session_state.token_stats = {"rounds": 0, "input_tokens": 0, "output_tokens": 0}
 
 
 def call_api(messages):
@@ -58,6 +66,7 @@ def call_api(messages):
         messages=messages,
         temperature=TEMPERATURE,
         stream=True,
+        stream_options={"include_usage": True},
     )
 
 
@@ -128,16 +137,12 @@ with st.sidebar:
     st.markdown("### 当前人设")
     st.write(PERSONA_NAME)
     st.divider()
-    st.download_button(
-        "导出对话",
-        data=build_markdown(st.session_state.messages),
-        file_name=f"interview_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md",
-        mime="text/markdown",
-        width="stretch",
-    )
+    export_slot = st.empty()  # 在脚本末尾填充，确保包含本轮最新回复
     if st.button("清空对话", width="stretch"):
         clear_history()
         st.rerun()
+    st.divider()
+    stats_slot = st.empty()  # 在脚本末尾填充，实时显示最新 Token 统计
 
 # 渲染历史消息（system 消息不显示）
 for msg in st.session_state.messages:
@@ -159,10 +164,13 @@ if prompt := st.chat_input("请输入你的回答…"):
             placeholder = st.empty()
             reply_parts = []
             finish_reason = None
+            usage = None
             try:
                 with st.spinner("思考中…"):
                     stream = call_api(st.session_state.messages)
                     for chunk in stream:
+                        if getattr(chunk, "usage", None):
+                            usage = chunk.usage
                         if not chunk.choices:
                             continue
                         choice = chunk.choices[0]
@@ -192,3 +200,34 @@ if prompt := st.chat_input("请输入你的回答…"):
                 )
                 # 一轮完整对话落盘到本地 JSONL
                 save_round_to_jsonl(prompt, reply)
+                # 累加本会话 Token 统计（失败/回滚的轮次不计入）
+                stats = st.session_state.token_stats
+                stats["rounds"] += 1
+                if usage is not None:
+                    stats["input_tokens"] += usage.prompt_tokens or 0
+                    stats["output_tokens"] += usage.completion_tokens or 0
+
+# 脚本末尾统一填充侧边栏：导出按钮与 Token 统计都使用本轮处理后的最新数据
+with export_slot.container():
+    st.download_button(
+        "导出对话",
+        data=build_markdown(st.session_state.messages),
+        file_name=f"interview_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md",
+        mime="text/markdown",
+        width="stretch",
+    )
+
+with stats_slot.container():
+    stats = st.session_state.token_stats
+    cost = (
+        stats["input_tokens"] / 1_000_000 * INPUT_PRICE_PER_M
+        + stats["output_tokens"] / 1_000_000 * OUTPUT_PRICE_PER_M
+    )
+    st.markdown("### Token 统计")
+    st.write(f"本会话轮数：{stats['rounds']}")
+    st.write(f"累计输入 Token：{stats['input_tokens']:,}")
+    st.write(f"累计输出 Token：{stats['output_tokens']:,}")
+    st.write(f"估算花费：¥{cost:.6f}")
+    st.caption(
+        f"估算口径：输入 ¥{INPUT_PRICE_PER_M}/百万、输出 ¥{OUTPUT_PRICE_PER_M}/百万 tokens，仅供参考"
+    )
